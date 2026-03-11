@@ -35,6 +35,12 @@ pip3 install FlagEmbedding
 pip3 install faiss-cpu
 ```
 
+## 📦 Data Setup (LLVM IR Required)
+
+Before running any compiler autotuning preprocessing/training script, prepare the raw LLVM IR dataset first.
+
+See: `examples/data_preprocess/DATA_SETUP.md`
+
 ---
 
 ## 🧪 Training

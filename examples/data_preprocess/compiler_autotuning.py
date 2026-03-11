@@ -18,14 +18,24 @@ Preprocess the compiler autotuning dataset to parquet format
 
 import os
 import pandas as pd
-import datasets
 import argparse
 import json
 import random
-import ast
 from tqdm import tqdm
 import numpy as np
-from verl.utils.hdfs_io import copy, makedirs
+import pyarrow as pa
+import pyarrow.parquet as pq
+try:
+    from verl.utils.hdfs_io import copy, makedirs
+except Exception:
+    import shutil
+    def makedirs(path):
+        os.makedirs(path, exist_ok=True)
+    def copy(src, dst):
+        if os.path.isdir(src):
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
 from agent_r1.tool.tools.comiler_autotuning.raw_tool.get_autophase import get_autophase_obs
 
 def read_llvm_ir_file(file_path):
@@ -65,6 +75,131 @@ def get_autophase_features(ll_code):
         return None
 
 
+def resolve_data_path(path):
+    if os.path.isabs(path):
+        return path
+    if os.path.exists(path):
+        return path
+    script_dir_path = os.path.join(os.path.dirname(__file__), path)
+    if os.path.exists(script_dir_path):
+        return script_dir_path
+    raise FileNotFoundError(f"Could not find {path}")
+
+
+def process_single_row(row, llvm_ir_dir=None):
+    filename = row['Filename']
+    overoz = row['OverOz']
+    pass_sequence = row['PassSequence']
+
+    ll_code = None
+    if llvm_ir_dir is not None:
+        ll_file_path = os.path.join(llvm_ir_dir, filename)
+        ll_code = read_llvm_ir_file(ll_file_path)
+
+    if not ll_code:
+        print(f"Warning: Failed to read {filename}, skipping")
+        return None
+
+    initial_features = get_autophase_features(ll_code)
+    if not initial_features:
+        print(f"Warning: Failed to get autophase features for {filename}, skipping")
+        return None
+
+    return {
+        'filename': filename,
+        'll_code': ll_code,  # 保留原始代码，用于后续计算overOz
+        'autophase_features': json.dumps(initial_features),
+        'overoz': overoz,
+        'pass_sequence': pass_sequence
+    }
+
+
+def build_output_record(example, split, idx, instruction_following, val_source=None):
+    filename = example.get('filename', '')
+    autophase_features = example.get('autophase_features', '{}')
+    pass_sequence = example.get('pass_sequence', [])
+    overoz = example.get('overoz', [])
+
+    try:
+        features_dict = json.loads(autophase_features)
+    except Exception:
+        features_dict = {}
+
+    initial_inst_count = features_dict.get('TotalInsts', 'N/A')
+    formatted_features = json.dumps(features_dict, indent=2)
+    features_text = (
+        "The LLVM IR code is represented by autophase features, the initial autophase features are:\n"
+        f"```json\n{formatted_features}\n```\n\n"
+        f"Initial instruction count: {initial_inst_count}\n"
+    )
+
+    prompt = instruction_following + " \n"
+    prompt += features_text
+    prompt += (
+        "\nNote: When calling the 'instrcount' and 'find_best_pass_sequence' tools, "
+        f"use the exact filename provided above: {filename}"
+    )
+    prompt += '''
+
+Your task is to:
+
+Evaluate the provided Initial Candidate Pass Sequence using the instrcount tool to determine its instruction count improvement compared to the default -Oz optimization.
+If the initial sequence provides a positive improvement (improvement_over_oz > 0), recommend it as the final answer.
+If the initial sequence does not provide a positive improvement (improvement_over_oz <= 0), use the find_best_pass_sequence tool to search for a better sequence.
+If the search finds a sequence with positive improvement (improvement_percentage > 0), recommend that sequence.
+If the search tool fails to find a sequence with positive improvement, recommend the default ['-Oz'] sequence as the safest option.
+Present your reasoning step-by-step using <think> tags and tool interactions using <tool_call> and <tool_response> structure, concluding with the final recommended sequence in an <answer> tag.
+'''
+
+    extra_info = {
+        'split': split,
+        'index': str(idx),
+        'pass_sequence': pass_sequence,
+        'overoz': overoz
+    }
+    if val_source:
+        extra_info['validation_source'] = val_source
+
+    return {
+        "data_source": val_source,
+        "prompt": [{
+            "role": "user",
+            "content": prompt,
+        }],
+        "ability": "compiler_autotuning",
+        "reward_model": {
+            "style": "rule",
+            "ground_truth": filename
+        },
+        "extra_info": extra_info
+    }
+
+
+class StreamingParquetWriter:
+    def __init__(self, output_path, empty_columns):
+        self.output_path = output_path
+        self.empty_columns = empty_columns
+        self._writer = None
+        self._schema = None
+        self.rows = 0
+
+    def write_records(self, records):
+        if not records:
+            return
+        table = pa.Table.from_pylist(records, schema=self._schema)
+        if self._writer is None:
+            self._schema = table.schema
+            self._writer = pq.ParquetWriter(self.output_path, self._schema)
+        self._writer.write_table(table)
+        self.rows += len(records)
+
+    def close(self):
+        if self._writer is not None:
+            self._writer.close()
+            return
+        pd.DataFrame(columns=self.empty_columns).to_parquet(self.output_path, index=False)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--data_file', default='compiler_autotuning_data.csv',
@@ -83,6 +218,8 @@ if __name__ == '__main__':
                         help='Maximum number of samples to process')
     parser.add_argument('--seed', type=int, default=42,
                         help='Random seed for data splitting')
+    parser.add_argument('--write_batch_size', type=int, default=256,
+                        help='Parquet streaming batch size')
 
     args = parser.parse_args()
 
@@ -94,212 +231,127 @@ if __name__ == '__main__':
     local_dir = os.path.expanduser(args.local_dir)
     os.makedirs(local_dir, exist_ok=True)
 
-    # Load the main dataset
     print(f"Loading compiler autotuning data from {args.data_file}...")
-    
-    # Determine the full path to the main CSV file
-    if os.path.isabs(args.data_file):
-        csv_path = args.data_file
-    else:
-        # If it's a relative path, check if it's in the current directory
-        if os.path.exists(args.data_file):
-            csv_path = args.data_file
-        # Check if it's in the same directory as this script
-        elif os.path.exists(os.path.join(os.path.dirname(__file__), args.data_file)):
-            csv_path = os.path.join(os.path.dirname(__file__), args.data_file)
-        else:
-            raise FileNotFoundError(f"Could not find {args.data_file}")
-    
-    # Read the main CSV file
+    csv_path = resolve_data_path(args.data_file)
     main_df = pd.read_csv(csv_path)
-    
-    # Limit the number of samples if needed
+
     if args.max_samples is not None and args.max_samples < len(main_df):
         main_df = main_df.sample(n=args.max_samples, random_state=args.seed)
         print(f"Limited main dataset to {len(main_df)} samples")
-    
-    # Process the main dataframe for training and testing
-    def process_dataframe(df, llvm_ir_dir=None):
-        data_records = []
-        for _, row in tqdm(df.iterrows(), total=len(df), desc="Processing data"):
-            # Extract filename
-            filename = row['Filename']
-            overoz = row['OverOz']
-            pass_sequence = row['PassSequence']
-            
-            # Read LLVM IR code if directory is provided
-            ll_code = None
-            if llvm_ir_dir is not None:
-                ll_file_path = os.path.join(llvm_ir_dir, filename)
-                ll_code = read_llvm_ir_file(ll_file_path)
-            
-            if ll_code:
-                # 计算初始的autophase特征
-                initial_features = get_autophase_features(ll_code)
-                
-                if initial_features:
-                    # Create record
-                    record = {
-                        'filename': filename,
-                        'll_code': ll_code,  # 保留原始代码，用于后续计算overOz
-                        'autophase_features': json.dumps(initial_features),
-                        'overoz' : overoz,
-                        'pass_sequence': pass_sequence
-                    }
-                    
-                    data_records.append(record)
-                else:
-                    print(f"Warning: Failed to get autophase features for {filename}, skipping")
-            else:
-                print(f"Warning: Failed to read {filename}, skipping")
-        
-        return data_records
-    
-    # Process main dataset (for train and test)
-    main_records = process_dataframe(main_df, args.llvm_ir_dir)
-    main_dataset = datasets.Dataset.from_pandas(pd.DataFrame(main_records))
-    
-    # Split the main dataset into train and test
-    splits = main_dataset.train_test_split(
-        test_size=args.test_ratio,
-        seed=args.seed
+    instruction_following = "Act as a compiler optimization expert finding an optimal pass sequence for LLVM IR, aiming to reduce the total instruction count."
+    batch_size = max(1, int(args.write_batch_size))
+
+    train_writer = StreamingParquetWriter(
+        os.path.join(local_dir, 'train.parquet'),
+        empty_columns=["data_source", "prompt", "ability", "reward_model", "extra_info"]
     )
-    train_dataset = splits['train']
-    test_dataset = splits['test']
-    
-    # Process validation datasets (multiple)
-    validation_datasets = {}
-    
+    test_writer = StreamingParquetWriter(
+        os.path.join(local_dir, 'test.parquet'),
+        empty_columns=["data_source", "prompt", "ability", "reward_model", "extra_info"]
+    )
+
+    split_rng = random.Random(args.seed)
+    force_first_valid_to_test = args.test_ratio > 0
+    train_batch = []
+    test_batch = []
+    train_count = 0
+    test_count = 0
+    skipped_count = 0
+    train_idx = 0
+    test_idx = 0
+
+    for _, row in tqdm(main_df.iterrows(), total=len(main_df), desc="Processing main data"):
+        processed = process_single_row(row, args.llvm_ir_dir)
+        if processed is None:
+            skipped_count += 1
+            continue
+
+        if force_first_valid_to_test:
+            to_test = True
+            force_first_valid_to_test = False
+        else:
+            to_test = split_rng.random() < args.test_ratio
+
+        if to_test:
+            out = build_output_record(
+                processed,
+                split='test',
+                idx=test_idx,
+                instruction_following=instruction_following
+            )
+            test_batch.append(out)
+            test_idx += 1
+            test_count += 1
+            if len(test_batch) >= batch_size:
+                test_writer.write_records(test_batch)
+                test_batch = []
+        else:
+            out = build_output_record(
+                processed,
+                split='train',
+                idx=train_idx,
+                instruction_following=instruction_following
+            )
+            train_batch.append(out)
+            train_idx += 1
+            train_count += 1
+            if len(train_batch) >= batch_size:
+                train_writer.write_records(train_batch)
+                train_batch = []
+
+    train_writer.write_records(train_batch)
+    test_writer.write_records(test_batch)
+    train_writer.close()
+    test_writer.close()
+
+    print(f"Main dataset split: {train_count} train, {test_count} test (skipped: {skipped_count})")
+
+    validation_counts = {}
     for val_file in args.val_files:
-        # Get a base name for this validation dataset (without extension)
         val_base_name = os.path.splitext(os.path.basename(val_file))[0]
         print(f"Loading validation data from {val_file}...")
-        
-        # Determine the full path to the validation CSV file
-        if os.path.isabs(val_file):
-            val_csv_path = val_file
-        else:
-            # If it's a relative path, check if it's in the current directory
-            if os.path.exists(val_file):
-                val_csv_path = val_file
-            # Check if it's in the same directory as this script
-            elif os.path.exists(os.path.join(os.path.dirname(__file__), val_file)):
-                val_csv_path = os.path.join(os.path.dirname(__file__), val_file)
-            else:
-                print(f"Warning: Could not find validation file {val_file}, skipping")
-                continue
-        
+
         try:
-            # Read the validation CSV file
+            val_csv_path = resolve_data_path(val_file)
             val_df = pd.read_csv(val_csv_path)
-            print(f"Loaded {len(val_df)} validation samples from {val_file}")
-            
-            # Process validation dataset
-            val_records = process_dataframe(val_df, args.llvm_ir_dir)
-            val_dataset = datasets.Dataset.from_pandas(pd.DataFrame(val_records))
-            
-            # Add to the validation datasets dictionary
-            validation_datasets[val_base_name] = val_dataset
         except Exception as e:
-            print(f"Error processing validation file {val_file}: {e}")
+            print(f"Error loading validation file {val_file}: {e}")
             continue
-    
-    # Print dataset split information
-    print(f"Dataset split: {len(train_dataset)} train, {len(test_dataset)} test")
-    for val_name, val_dataset in validation_datasets.items():
-        print(f"Validation dataset '{val_name}': {len(val_dataset)} samples")
-    
-    # Instruction template
-    instruction_following = f"""Act as a compiler optimization expert finding an optimal pass sequence for LLVM IR, aiming to reduce the total instruction count."""
 
-    # Process each data item
-    def make_map_fn(split, val_source=None):
-        def process_fn(example, idx):
-            # Basic info
-            filename = example.get('filename', '')
-            ll_code = example.get('ll_code', '')
-            autophase_features = example.get('autophase_features', '{}')
-            pass_sequence = example.get('pass_sequence', [])
-            overoz = example.get('overoz', [])
-            
-            # 解析autophase特征
-            try:
-                features_dict = json.loads(autophase_features)
-            except:
-                features_dict = {}
-                
-            # 创建特征表示并获取初始指令计数
-            initial_inst_count = features_dict.get('TotalInsts', 'N/A')
-            formatted_features = json.dumps(features_dict, indent=2)
-            features_text = f"The LLVM IR code is represented by autophase features, the initial autophase features are:\n```json\n{formatted_features}\n```\n\nInitial instruction count: {initial_inst_count}\n"
-            
-            # Create prompt
-            prompt = instruction_following + " \n"
-            # prompt += f"Filename for tool call reference: {filename}\n\n"
-            prompt += features_text
-            
-            # 添加一个提示，告诉模型如何在tool_call中使用文件名
-            prompt += f"\nNote: When calling the 'instrcount' and 'find_best_pass_sequence' tools, use the exact filename provided above: {filename}"
-            
-            prompt += f'''\n
-Your task is to:
-
-Evaluate the provided Initial Candidate Pass Sequence using the instrcount tool to determine its instruction count improvement compared to the default -Oz optimization.
-If the initial sequence provides a positive improvement (improvement_over_oz > 0), recommend it as the final answer.
-If the initial sequence does not provide a positive improvement (improvement_over_oz <= 0), use the find_best_pass_sequence tool to search for a better sequence.
-If the search finds a sequence with positive improvement (improvement_percentage > 0), recommend that sequence.
-If the search tool fails to find a sequence with positive improvement, recommend the default ['-Oz'] sequence as the safest option.
-Present your reasoning step-by-step using <think> tags and tool interactions using <tool_call> and <tool_response> structure, concluding with the final recommended sequence in an <answer> tag.
-'''
-            # Create extra_info with validation source if applicable
-            extra_info = {
-                'split': split,
-                'index': str(idx),
-                'pass_sequence': pass_sequence,
-                'overoz': overoz
-            }
-            
-            # Add validation source information if provided
-            if val_source:
-                extra_info['validation_source'] = val_source
-                
-            # Create data record
-            data = {
-                "data_source": val_source,
-                "prompt": [{
-                    "role": "user",
-                    "content": prompt,
-                }],
-                "ability": "compiler_autotuning",
-                "reward_model": {
-                    "style": "rule",
-                    "ground_truth": filename 
-                },
-                "extra_info": extra_info
-            }
-            return data
-
-        return process_fn
-
-    # Apply the processing function for train and test
-    train_dataset = train_dataset.map(function=make_map_fn('train'), with_indices=True)
-    test_dataset = test_dataset.map(function=make_map_fn('test'), with_indices=True)
-    
-    # Save datasets to parquet files
-    train_dataset.to_parquet(os.path.join(local_dir, 'train.parquet'))
-    test_dataset.to_parquet(os.path.join(local_dir, 'test.parquet'))
-    
-    # Process and save each validation dataset
-    for val_name, val_dataset in validation_datasets.items():
-        processed_val_dataset = val_dataset.map(
-            function=make_map_fn('validation', val_source=val_name), 
-            with_indices=True
+        val_writer = StreamingParquetWriter(
+            os.path.join(local_dir, f'validation_{val_base_name}.parquet'),
+            empty_columns=["data_source", "prompt", "ability", "reward_model", "extra_info"]
         )
-        validation_filename = f'validation_{val_name}.parquet'
-        processed_val_dataset.to_parquet(os.path.join(local_dir, validation_filename))
-        print(f"Saved validation dataset '{val_name}' to {os.path.join(local_dir, validation_filename)}")
-    
+        val_batch = []
+        val_count = 0
+        val_skipped = 0
+
+        for _, row in tqdm(val_df.iterrows(), total=len(val_df), desc=f"Processing {val_base_name}"):
+            processed = process_single_row(row, args.llvm_ir_dir)
+            if processed is None:
+                val_skipped += 1
+                continue
+            out = build_output_record(
+                processed,
+                split='validation',
+                idx=val_count,
+                instruction_following=instruction_following,
+                val_source=val_base_name
+            )
+            val_batch.append(out)
+            val_count += 1
+            if len(val_batch) >= batch_size:
+                val_writer.write_records(val_batch)
+                val_batch = []
+
+        val_writer.write_records(val_batch)
+        val_writer.close()
+        validation_counts[val_base_name] = (val_count, val_skipped)
+        print(f"Saved validation dataset '{val_base_name}' ({val_count} rows, skipped {val_skipped})")
+
     print(f"Saved processed datasets to {local_dir}")
+    for val_name, (count, skipped) in validation_counts.items():
+        print(f"Validation dataset '{val_name}': {count} samples (skipped: {skipped})")
     
     # If HDFS directory is provided, copy the datasets there
     if args.hdfs_dir is not None:
